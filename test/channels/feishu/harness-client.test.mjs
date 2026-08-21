@@ -585,9 +585,33 @@ test('HarnessReplyTracker emits tool progress without exposing tool results', ()
     { type: 'user/message', seq: 2, data: { source: { rpcId: 'prompt-tool' } } },
     { type: 'tool/call', seq: 3, data: { turn: 1, step: 1, name: 'web_search' } },
   ]);
-  assert.deepEqual(update, { type: 'tool', name: 'web_search' });
+  assert.deepEqual(update, { type: 'tool', name: 'web_search', index: 1, detail: null });
 
   assert.deepEqual(tracker.consume([
     { type: 'tool/result', seq: 4, data: { turn: 1, step: 1, secret: 'not rendered' } },
   ]), { type: 'status', text: '正在整理结果…' });
+});
+
+test('HarnessReplyTracker prefers a narration over a trailing tool call in the same batch', () => {
+  const tracker = new HarnessReplyTracker({ promptRpcId: 'prompt-narrate' });
+  tracker.consume([
+    { type: 'turn/start', seq: 1, data: { turn: 1 } },
+    { type: 'user/message', seq: 2, data: { source: { rpcId: 'prompt-narrate' } } },
+    { type: 'tool/call', seq: 3, data: { turn: 1, name: 'bash' } },
+  ]);
+  // The research loop: short narration, then the next tool call in the same
+  // poll batch — the narration must win over the trailing tool update.
+  const update = tracker.consume([
+    { type: 'assistant/message', seq: 4, data: { turn: 1, message: { content: [{ type: 'text', text: '已确认曼联第 3,继续挖明细' }] } } },
+    { type: 'tool/call', seq: 5, data: { turn: 1, name: 'web_search', arguments: '{"query":"x"}' } },
+  ]);
+  assert.deepEqual(update, { type: 'narrate', text: '已确认曼联第 3,继续挖明细' });
+
+  // A later batch without a fresh narration flows the tool update normally.
+  const next = tracker.consume([
+    { type: 'tool/call', seq: 6, data: { turn: 1, name: 'bash', arguments: '{"description":"read table"}' } },
+  ]);
+  assert.equal(next.type, 'tool');
+  assert.equal(next.index, 3);
+  assert.equal(next.detail, 'read table');
 });

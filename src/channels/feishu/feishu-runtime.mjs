@@ -85,7 +85,7 @@ export class FeishuRuntime {
     ownerOpenIds,
     harness,
     state,
-    replyTimeoutMs = 600000,
+    replyTimeoutMs = 0,
     connectTimeoutMs = 15000,
     requestTimeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
     logger = console,

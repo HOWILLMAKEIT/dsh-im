@@ -104,7 +104,7 @@ export async function createProductionController(ctx, config = {}, internals = {
         secret,
         harness: workspaceScope.harness,
         state: workspaceScope.state,
-        replyTimeoutMs: config.replyTimeoutMs ?? 600_000,
+        replyTimeoutMs: config.replyTimeoutMs ?? 0,
         connectTimeoutMs: config.connectTimeoutMs ?? 20_000,
         maxReconnectAttempts: config.maxReconnectAttempts ?? 10,
         logger: {

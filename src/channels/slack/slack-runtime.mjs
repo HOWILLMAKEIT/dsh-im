@@ -269,7 +269,7 @@ export class SlackRuntime {
     harness,
     state,
     logger = console,
-    replyTimeoutMs = 600_000,
+    replyTimeoutMs = 0,
     connectTimeoutMs = 20_000,
     createApi = (options) => new SlackApi(options),
     createWebSocket = (url) => new WebSocket(url),

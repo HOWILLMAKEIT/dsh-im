@@ -20,6 +20,7 @@ import {
 } from '../shared/model-command.mjs';
 import { runWorkspaceCommand } from '../shared/workspace-command.mjs';
 import { askInWorkspaceSession } from '../shared/workspace-session.mjs';
+import { createProgressReporter } from '../shared/progress-reporter.mjs';
 import {
   hasInboundImages,
   imagePromptUserMessage,
@@ -271,7 +272,7 @@ export class DingtalkHarnessBridge {
     state,
     status = createDingtalkBridgeStatus(),
     logger = console,
-    replyTimeoutMs = 600_000,
+    replyTimeoutMs = 0,
     maxMessageChars = 4_000,
     signal,
   }) {
@@ -586,29 +587,39 @@ export class DingtalkHarnessBridge {
         });
         cardStarted = await cardStream.start(CARD_INITIAL_TEXT);
       }
-      const { answer } = await askInWorkspaceSession({
-        harness: this.#harness,
-        state: this.#state,
-        key,
-        ...(hasImages ? { content } : { text }),
-        createOptions: { signal: this.#signal },
-        existsOptions: { signal: this.#signal },
-        askOptions: {
-          timeoutMs: this.#replyTimeoutMs,
-          signal: this.#signal,
-          control: { owner: this, key },
-          onUpdate: cardStarted
-            ? (update) => cardStream.push(progressText(update))
-            : undefined,
-          onInteraction: (interaction) => this.#handleInteraction(interaction, {
-            key,
-            actor: sender,
-            sessionWebhook,
-            requiresMention: String(message.conversationType) === '2',
-          }),
-          onInteractionResolved: (resolution) => this.#handleInteractionResolved(resolution),
-        },
+      const progress = cardStarted ? null : createProgressReporter({
+        send: (value) => this.#send(sessionWebhook, value),
+        logger: { warn: (...args) => this.#logger.warn?.('[dsh-dingtalk]', ...args) },
       });
+      await progress?.start();
+      let answer;
+      try {
+        ({ answer } = await askInWorkspaceSession({
+          harness: this.#harness,
+          state: this.#state,
+          key,
+          ...(hasImages ? { content } : { text }),
+          createOptions: { signal: this.#signal },
+          existsOptions: { signal: this.#signal },
+          askOptions: {
+            timeoutMs: this.#replyTimeoutMs,
+            signal: this.#signal,
+            control: { owner: this, key },
+            onUpdate: cardStarted
+              ? (update) => cardStream.push(progressText(update))
+              : (update) => progress?.onUpdate(update),
+            onInteraction: (interaction) => this.#handleInteraction(interaction, {
+              key,
+              actor: sender,
+              sessionWebhook,
+              requiresMention: String(message.conversationType) === '2',
+            }),
+            onInteractionResolved: (resolution) => this.#handleInteractionResolved(resolution),
+          },
+        }));
+      } finally {
+        await progress?.flush();
+      }
       const streamed = cardStarted && await cardStream.finish(answer);
       if (!streamed) await this.#send(sessionWebhook, answer);
       increment(this.#status, 'messagesReplied');

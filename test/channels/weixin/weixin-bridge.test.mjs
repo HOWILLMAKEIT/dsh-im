@@ -14,6 +14,8 @@ function deferred() {
   return { promise, resolve, reject };
 }
 
+const wait = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
+
 async function eventually(predicate, messageText = 'condition was not met') {
   const deadline = Date.now() + 1_000;
   while (Date.now() < deadline) {
@@ -290,6 +292,96 @@ test('bridge maps the scanning Weixin user to one persistent Harness session and
   ]);
   assert.equal(status.messagesReceived, 2);
   assert.equal(status.messagesReplied, 2);
+});
+
+test('Weixin shows progress while a long Harness turn is still running', async () => {
+  const fixture = stateFixture();
+  fixture.sessions.set('p2p:owner-user', 'session-long');
+  const sent = [];
+  const started = deferred();
+  const release = deferred();
+  const bridge = new WeixinHarnessBridge({
+    api: { sendText: async (request) => sent.push(request) },
+    baseUrl: 'https://ilinkai.weixin.qq.com/',
+    token: 'host-token',
+    ownerUserId: 'owner-user',
+    harness: {
+      sessionExists: async () => true,
+      ask: async (_sessionId, _text, options) => {
+        started.resolve();
+        await release.promise;
+        await options.onUpdate({ type: 'tool', name: '搜索' });
+        return '长任务完成';
+      },
+    },
+    state: fixture.state,
+  });
+
+  const turn = bridge.accept(message('long-turn', '执行长任务'));
+  await started.promise;
+  await eventually(() => sent.some(({ text }) => text === '正在处理，请稍候…'));
+  release.resolve();
+  await turn;
+
+  assert.equal(sent.at(-1).text, '长任务完成');
+});
+
+test('Weixin cancels pending progress when a Harness turn fails', async () => {
+  const fixture = stateFixture();
+  fixture.sessions.set('p2p:owner-user', 'session-failure');
+  const sent = [];
+  const bridge = new WeixinHarnessBridge({
+    api: { sendText: async (request) => sent.push(request) },
+    baseUrl: 'https://ilinkai.weixin.qq.com/',
+    token: 'host-token',
+    ownerUserId: 'owner-user',
+    harness: {
+      sessionExists: async () => true,
+      ask: async () => {
+        throw new Error('Harness failed');
+      },
+    },
+    state: fixture.state,
+  });
+
+  await bridge.accept(message('failed-turn', '执行失败任务'));
+  await wait(800);
+
+  assert.equal(sent.some(({ text }) => text === '正在处理，请稍候…'), false);
+  assert.equal(sent.at(-1).text, '消息处理失败，请稍后重试。');
+});
+
+test('Weixin retries a rejected context token without exposing a generic failure', async () => {
+  const fixture = stateFixture();
+  fixture.sessions.set('p2p:owner-user', 'session-retry');
+  const sent = [];
+  const bridge = new WeixinHarnessBridge({
+    api: {
+      sendText: async (request) => {
+        sent.push(request);
+        if (request.contextToken) {
+          const error = new Error('expired context');
+          error.code = 'send-rejected';
+          error.ret = -2;
+          throw error;
+        }
+      },
+    },
+    baseUrl: 'https://ilinkai.weixin.qq.com/',
+    token: 'host-token',
+    ownerUserId: 'owner-user',
+    harness: {
+      sessionExists: async () => true,
+      ask: async () => '上下文已恢复',
+    },
+    state: fixture.state,
+  });
+
+  await bridge.accept(message('expired-context', '继续任务'));
+
+  assert.equal(sent.at(-1).text, '上下文已恢复');
+  assert.equal(sent.at(-1).contextToken, undefined);
+  assert.equal(sent.some(({ text }) => text.includes('消息处理失败')), false);
 });
 
 test('Weixin answers a multi-question interaction before the original turn queue', async () => {

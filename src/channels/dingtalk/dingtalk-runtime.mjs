@@ -149,7 +149,7 @@ export class DingtalkRuntime {
     harness,
     state,
     logger = console,
-    replyTimeoutMs = 600_000,
+    replyTimeoutMs = 0,
     maxMessageChars = 4_000,
     connectTimeoutMs = 15_000,
     connectPollIntervalMs = 25,

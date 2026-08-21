@@ -13,6 +13,7 @@ import {
   runModelCommand,
 } from './model-command.mjs';
 import { askInWorkspaceSession } from './workspace-session.mjs';
+import { createProgressReporter } from './progress-reporter.mjs';
 import { HarnessApprovalQueue } from './harness-approval.mjs';
 import {
   hasInboundImages,
@@ -74,7 +75,7 @@ export class TextHarnessBridge {
     state,
     status = createTextBridgeStatus(),
     logger = console,
-    replyTimeoutMs = 600_000,
+    replyTimeoutMs = 0,
     signal,
   }) {
     if (!descriptor?.key || !descriptor?.label) throw new TypeError('A channel descriptor is required');
@@ -376,32 +377,42 @@ export class TextHarnessBridge {
       const content = hasImages
         ? await promptContentForMessage(message, { signal: this.#signal })
         : undefined;
-      const { answer } = await askInWorkspaceSession({
-        harness: this.#harness,
-        state: this.#state,
-        key: conversationKey,
-        text,
-        content,
-        createOptions: this.#signal ? { signal: this.#signal } : undefined,
-        existsOptions: this.#signal ? { signal: this.#signal } : undefined,
-        askOptions: {
-          timeoutMs: this.#replyTimeoutMs,
-          signal: this.#signal,
-          control: { owner: this, key: conversationKey },
-          onUpdate: stream ? async (update) => {
-            const progress = update.type === 'text' ? update.text
-              : update.type === 'tool' ? `正在使用${update.name}…` : update.text;
-            if (progress) await stream.update(progress);
-          } : undefined,
-          onInteraction: (interaction) => this.#handleInteraction(interaction, {
-            key: conversationKey,
-            actor: senderId,
-            target,
-            requiresMention: message.kind === 'group',
-          }),
-          onInteractionResolved: (resolution) => this.#handleInteractionResolved(resolution),
-        },
+      const progress = stream ? null : createProgressReporter({
+        send: (text) => this.#bot.sendText(target, text),
+        logger: { warn: (...args) => this.#logger.warn?.(`[dsh-im:${this.#descriptor.key}]`, ...args) },
       });
+      progress?.start();
+      let answer;
+      try {
+        ({ answer } = await askInWorkspaceSession({
+          harness: this.#harness,
+          state: this.#state,
+          key: conversationKey,
+          text,
+          content,
+          createOptions: this.#signal ? { signal: this.#signal } : undefined,
+          existsOptions: this.#signal ? { signal: this.#signal } : undefined,
+          askOptions: {
+            timeoutMs: this.#replyTimeoutMs,
+            signal: this.#signal,
+            control: { owner: this, key: conversationKey },
+            onUpdate: stream ? async (update) => {
+              const updateText = update.type === 'text' ? update.text
+                : update.type === 'tool' ? `正在使用${update.name}…` : update.text;
+              if (updateText) await stream.update(updateText);
+            } : (update) => progress?.onUpdate(update),
+            onInteraction: (interaction) => this.#handleInteraction(interaction, {
+              key: conversationKey,
+              actor: senderId,
+              target,
+              requiresMention: message.kind === 'group',
+            }),
+            onInteractionResolved: (resolution) => this.#handleInteractionResolved(resolution),
+          },
+        }));
+      } finally {
+        await progress?.flush();
+      }
       if (stream) {
         try {
           await stream.finish(answer);

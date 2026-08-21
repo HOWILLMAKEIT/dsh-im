@@ -105,7 +105,7 @@ export async function createProductionController(ctx, config = {}, internals = {
         token,
         harness: workspaceScope.harness,
         state: workspaceScope.state,
-        replyTimeoutMs: config.replyTimeoutMs ?? 600_000,
+        replyTimeoutMs: config.replyTimeoutMs ?? 0,
         maxMessageChars: config.maxMessageChars ?? 4_000,
         logger: {
           error: (...args) => logger.error?.(`[${botId}]`, ...args),

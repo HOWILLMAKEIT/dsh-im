@@ -45,7 +45,7 @@ export class WecomRuntime {
     harness,
     state,
     logger = console,
-    replyTimeoutMs = 600_000,
+    replyTimeoutMs = 0,
     connectTimeoutMs = 20_000,
     maxReconnectAttempts = 10,
     createClient = (options) => new WSClient(options),

@@ -171,6 +171,25 @@ test('sendText emits the iLink message envelope without reflecting the token in 
   assert.doesNotMatch(calls[0].init.body, /host-only-token/);
 });
 
+test('sendText exposes an expired context token business error for the bridge fallback', async () => {
+  const api = createWeixinApi({
+    fetchImpl: async () => jsonResponse({ ret: -2 }),
+  });
+
+  await assert.rejects(
+    api.sendText({
+      baseUrl: 'https://ilinkai.weixin.qq.com',
+      token: 'host-only-token',
+      toUserId: 'wx-user',
+      text: 'retry me',
+      contextToken: 'expired-context',
+    }),
+    (error) => error instanceof WeixinApiError
+      && error.code === 'send-rejected'
+      && error.ret === -2,
+  );
+});
+
 test('getUpdates converts its own long-poll timeout into an empty successful poll', async () => {
   const api = createWeixinApi({
     fetchImpl: async (_url, init) => new Promise((_resolve, reject) => {

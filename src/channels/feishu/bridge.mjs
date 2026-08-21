@@ -36,6 +36,7 @@ import {
   sessionListCard,
   workspaceListCard,
 } from './feishu-cards.mjs';
+import { createProgressReporter } from '../shared/progress-reporter.mjs';
 
 const INTERACTION_RESOLVED_TEXT = '这个问题已在其他客户端处理，无需再次回答。';
 const RESOLVED_REPLY_TTL_MS = 30 * 60_000;
@@ -141,7 +142,7 @@ export class FeishuHarnessBridge {
     state,
     status,
     allowedSenderOpenIds = new Set(),
-    replyTimeoutMs = 600_000,
+    replyTimeoutMs = 0,
     logger = console,
     signal,
   }) {
@@ -731,19 +732,7 @@ export class FeishuHarnessBridge {
       ? await promptContentForMessage(message, { signal: this.#signal })
       : undefined;
     if (!this.#channel?.stream) {
-      const { answer } = await askInWorkspaceSession({
-        harness: this.#harness,
-        state: this.#state,
-        key,
-        text,
-        content,
-        createOptions: { signal: this.#signal },
-        existsOptions: { signal: this.#signal },
-        askOptions: this.#interactionAskOptions(event, key),
-      });
-      for (const chunk of splitText(answer)) await this.#send(chatId, chunk);
-      this.#status.streamFallbacks = (this.#status.streamFallbacks ?? 0) + 1;
-      return;
+      return this.#answerWithTextProgress(event, key, text, content, chatId);
     }
 
     let promptStarted = false;
@@ -787,7 +776,19 @@ export class FeishuHarnessBridge {
       if (promptStarted) throw error;
 
       this.#logger.warn?.('[dsh-feishu] native stream unavailable; using text fallback:', error.message);
-      const { answer } = await askInWorkspaceSession({
+      await this.#answerWithTextProgress(event, key, text, content, chatId);
+    }
+  }
+
+  async #answerWithTextProgress(event, key, text, content, chatId) {
+    const progress = createProgressReporter({
+      send: (value) => this.#send(chatId, value),
+      logger: { warn: (...args) => this.#logger.warn?.('[dsh-feishu]', ...args) },
+    });
+    await progress.start();
+    let answer;
+    try {
+      ({ answer } = await askInWorkspaceSession({
         harness: this.#harness,
         state: this.#state,
         key,
@@ -795,11 +796,16 @@ export class FeishuHarnessBridge {
         content,
         createOptions: { signal: this.#signal },
         existsOptions: { signal: this.#signal },
-        askOptions: this.#interactionAskOptions(event, key),
-      });
-      for (const chunk of splitText(answer)) await this.#send(chatId, chunk);
-      this.#status.streamFallbacks = (this.#status.streamFallbacks ?? 0) + 1;
+        askOptions: {
+          ...this.#interactionAskOptions(event, key),
+          onUpdate: (update) => progress.onUpdate(update),
+        },
+      }));
+    } finally {
+      await progress.flush();
     }
+    for (const chunk of splitText(answer)) await this.#send(chatId, chunk);
+    this.#status.streamFallbacks = (this.#status.streamFallbacks ?? 0) + 1;
   }
 
   async #processInteractionReply(event, messageId, key, expected, processingReaction) {

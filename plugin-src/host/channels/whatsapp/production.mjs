@@ -107,7 +107,7 @@ export async function createProductionController(ctx, config = {}, internals = {
         authDir,
         harness: workspaceScope.harness,
         state: workspaceScope.state,
-        replyTimeoutMs: config.replyTimeoutMs ?? 600_000,
+        replyTimeoutMs: config.replyTimeoutMs ?? 0,
         connectTimeoutMs: config.connectTimeoutMs ?? 30_000,
         createSession,
         logger: {

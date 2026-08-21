@@ -227,7 +227,7 @@ export class TelegramRuntime {
     harness,
     state,
     logger = console,
-    replyTimeoutMs = 600_000,
+    replyTimeoutMs = 0,
     createApi = (options) => new TelegramApi(options),
   }) {
     if (!config || !token || !harness || !state) {

@@ -16,6 +16,7 @@ import {
   runModelCommand,
 } from '../shared/model-command.mjs';
 import { askInWorkspaceSession } from '../shared/workspace-session.mjs';
+import { createProgressReporter } from '../shared/progress-reporter.mjs';
 import {
   fetchImageBuffer,
   hasInboundImages,
@@ -157,7 +158,7 @@ export class QqHarnessBridge {
     state,
     status = createQqBridgeStatus(),
     logger = console,
-    replyTimeoutMs = 600_000,
+    replyTimeoutMs = 0,
     signal,
     fetchImpl = fetch,
   }) {
@@ -416,6 +417,11 @@ export class QqHarnessBridge {
           this.#logger.warn?.('[dsh-im:qq] unable to start a QQ stream; using a text reply:', error);
         }
       }
+      const progress = stream ? null : createProgressReporter({
+        send: (value) => this.#bot.sendText(target, value),
+        logger: { warn: (...args) => this.#logger.warn?.('[dsh-im:qq]', ...args) },
+      });
+      await progress?.start();
       let answer;
       try {
         ({ answer } = await askInWorkspaceSession({
@@ -436,7 +442,7 @@ export class QqHarnessBridge {
                   ? `正在使用${update.name}…`
                   : update.text;
               if (progress) await stream.update(progress);
-            } : undefined,
+            } : (update) => progress?.onUpdate(update),
             onInteraction: (interaction) => this.#handleInteraction(interaction, {
               key,
               actor: sender,
@@ -447,6 +453,7 @@ export class QqHarnessBridge {
           },
         }));
       } finally {
+        await progress?.flush();
         await Promise.allSettled([
           this.#cancelPendingInteraction(key),
           this.#approvals.closeRoute(key),

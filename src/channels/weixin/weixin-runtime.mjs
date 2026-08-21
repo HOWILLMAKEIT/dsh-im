@@ -87,7 +87,7 @@ export class WeixinRuntime {
     harness,
     state,
     logger = console,
-    replyTimeoutMs = 600_000,
+    replyTimeoutMs = 0,
     maxMessageChars = 4_000,
     startRetryDelaysMs,
   }) {

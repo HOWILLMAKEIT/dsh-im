@@ -21,6 +21,7 @@ import {
 } from '../shared/model-command.mjs';
 import { runWorkspaceCommand } from '../shared/workspace-command.mjs';
 import { askInWorkspaceSession } from '../shared/workspace-session.mjs';
+import { createProgressReporter } from '../shared/progress-reporter.mjs';
 import {
   hasInboundImages,
   imagePromptUserMessage,
@@ -48,6 +49,8 @@ const HELP_TEXT = [
   '/status  检查连接状态',
   '/help  显示本帮助',
 ].join('\n');
+
+const MAX_EXPIRED_CONTEXT_TOKENS = 256;
 
 function conversationKey(userId) {
   return `p2p:${userId}`;
@@ -99,6 +102,7 @@ export class WeixinHarnessBridge {
   #acceptedMessageIds = new Set();
   #approvalTasks = new Set();
   #commandTasks = new Set();
+  #expiredContextTokens = new Set();
   #approvals;
 
   constructor({
@@ -110,7 +114,7 @@ export class WeixinHarnessBridge {
     state,
     status = createWeixinBridgeStatus(),
     logger = console,
-    replyTimeoutMs = 600_000,
+    replyTimeoutMs = 0,
     maxMessageChars = 4_000,
     signal,
   }) {
@@ -368,6 +372,11 @@ export class WeixinHarnessBridge {
       const content = hasImages
         ? await promptContentForMessage(promptMessage, { signal: this.#signal })
         : undefined;
+      const progress = createProgressReporter({
+        send: (text) => this.#send(sender, text, contextToken, runId),
+        logger: { warn: (...args) => this.#logger.warn?.('[dsh-weixin]', ...args) },
+      });
+      await progress.start();
       let answer;
       try {
         ({ answer } = await askInWorkspaceSession({
@@ -381,6 +390,7 @@ export class WeixinHarnessBridge {
             timeoutMs: this.#replyTimeoutMs,
             signal: this.#signal,
             control: { owner: this, key },
+            onUpdate: (update) => progress.onUpdate(update),
             onInteraction: (interaction) => this.#handleInteraction(interaction, {
               key,
               actor: sender,
@@ -391,6 +401,7 @@ export class WeixinHarnessBridge {
           },
         }));
       } finally {
+        await progress.flush();
         await Promise.allSettled([
           this.#cancelPendingInteraction(key),
           this.#approvals.closeRoute(key),
@@ -732,15 +743,41 @@ export class WeixinHarnessBridge {
   }
 
   async #send(toUserId, text, contextToken, runId) {
+    const originalContextToken = nonEmptyString(contextToken) ?? undefined;
+    let effectiveContextToken = originalContextToken;
+    let effectiveRunId = runId;
+    if (originalContextToken && this.#expiredContextTokens.has(originalContextToken)) {
+      effectiveContextToken = undefined;
+      effectiveRunId = undefined;
+    }
     for (const chunk of splitWeixinText(text, this.#maxMessageChars)) {
-      await this.#api.sendText({
-        baseUrl: this.#baseUrl,
-        token: this.#token,
-        toUserId,
-        text: chunk,
-        contextToken,
-        runId,
-      });
+      try {
+        await this.#api.sendText({
+          baseUrl: this.#baseUrl,
+          token: this.#token,
+          toUserId,
+          text: chunk,
+          contextToken: effectiveContextToken,
+          runId: effectiveRunId,
+        });
+      } catch (error) {
+        if (!effectiveContextToken || error?.code !== 'send-rejected' || error?.ret !== -2) throw error;
+        this.#expiredContextTokens.delete(originalContextToken);
+        this.#expiredContextTokens.add(originalContextToken);
+        while (this.#expiredContextTokens.size > MAX_EXPIRED_CONTEXT_TOKENS) {
+          this.#expiredContextTokens.delete(this.#expiredContextTokens.values().next().value);
+        }
+        effectiveContextToken = undefined;
+        effectiveRunId = undefined;
+        await this.#api.sendText({
+          baseUrl: this.#baseUrl,
+          token: this.#token,
+          toUserId,
+          text: chunk,
+          contextToken: undefined,
+          runId: undefined,
+        });
+      }
     }
   }
 }

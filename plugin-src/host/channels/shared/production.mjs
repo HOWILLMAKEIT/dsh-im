@@ -103,7 +103,7 @@ export async function createTokenProductionController(ctx, config, internals, de
         token,
         harness: workspaceScope.harness,
         state: workspaceScope.state,
-        replyTimeoutMs: config.replyTimeoutMs ?? 600_000,
+        replyTimeoutMs: config.replyTimeoutMs ?? 0,
         connectTimeoutMs: config.connectTimeoutMs ?? 20_000,
         logger: {
           error: (...args) => logger.error?.(`[${botId}]`, ...args),

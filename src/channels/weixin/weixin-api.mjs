@@ -30,6 +30,7 @@ export class WeixinApiError extends Error {
     this.name = 'WeixinApiError';
     this.code = code;
     this.status = options.status;
+    this.ret = options.ret;
   }
 }
 
@@ -344,7 +345,9 @@ export function createWeixinApi({ fetchImpl = fetch } = {}) {
         },
       });
       if (response?.ret !== undefined && response.ret !== 0) {
-        throw new WeixinApiError('send-rejected', '微信服务拒绝了回复消息。');
+        throw new WeixinApiError('send-rejected', '微信服务拒绝了回复消息。', {
+          ret: response.ret,
+        });
       }
       return true;
     },

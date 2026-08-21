@@ -312,7 +312,7 @@ export class WhatsappRuntime {
     harness,
     state,
     logger = console,
-    replyTimeoutMs = 600_000,
+    replyTimeoutMs = 0,
     connectTimeoutMs = 30_000,
     createSession = createWhatsappWebSession,
   }) {

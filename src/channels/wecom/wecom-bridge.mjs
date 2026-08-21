@@ -16,6 +16,7 @@ import {
 } from '../shared/model-command.mjs';
 import { runWorkspaceCommand } from '../shared/workspace-command.mjs';
 import { askInWorkspaceSession } from '../shared/workspace-session.mjs';
+import { createProgressReporter } from '../shared/progress-reporter.mjs';
 import {
   hasInboundImages,
   ImagePromptError,
@@ -246,7 +247,7 @@ export class WecomHarnessBridge {
     state,
     status = createWecomBridgeStatus(),
     logger = console,
-    replyTimeoutMs = 600_000,
+    replyTimeoutMs = 0,
     generateStreamId = generateReqId,
     signal,
   }) {
@@ -542,37 +543,46 @@ export class WecomHarnessBridge {
       } catch (error) {
         this.#logger.warn?.('[dsh-im:wecom] unable to start a stream; using an active reply:', error);
       }
-
       const content = hasImages
         ? await promptContentForMessage(message, { signal: this.#signal })
         : undefined;
-      const { answer } = await askInWorkspaceSession({
-        harness: this.#harness,
-        state: this.#state,
-        key,
-        text,
-        content,
-        createOptions: { signal: this.#signal },
-        existsOptions: { signal: this.#signal },
-        askOptions: {
-          timeoutMs: this.#replyTimeoutMs,
-          signal: this.#signal,
-          control: { owner: this, key },
-          onUpdate: streamStarted && typeof this.#client.replyStreamNonBlocking === 'function'
-            ? async (update) => {
-                const progress = splitUtf8(progressText(update))[0];
-                if (progress) await this.#client.replyStreamNonBlocking(frame, streamId, progress, false);
-              }
-            : undefined,
-          onInteraction: (interaction) => this.#handleInteraction(interaction, {
-            key,
-            actor: senderId,
-            chatId,
-            requiresMention: body.chattype === 'group',
-          }),
-          onInteractionResolved: (resolution) => this.#handleInteractionResolved(resolution),
-        },
+      const progress = streamStarted ? null : createProgressReporter({
+        send: (value) => this.#sendImmediate(frame, chatId, value),
+        logger: { warn: (...args) => this.#logger.warn?.('[dsh-im:wecom]', ...args) },
       });
+      progress?.start();
+      let answer;
+      try {
+        ({ answer } = await askInWorkspaceSession({
+          harness: this.#harness,
+          state: this.#state,
+          key,
+          text,
+          content,
+          createOptions: { signal: this.#signal },
+          existsOptions: { signal: this.#signal },
+          askOptions: {
+            timeoutMs: this.#replyTimeoutMs,
+            signal: this.#signal,
+            control: { owner: this, key },
+            onUpdate: streamStarted && typeof this.#client.replyStreamNonBlocking === 'function'
+              ? async (update) => {
+                  const progressTextValue = splitUtf8(progressText(update))[0];
+                  if (progressTextValue) await this.#client.replyStreamNonBlocking(frame, streamId, progressTextValue, false);
+                }
+              : (update) => progress?.onUpdate(update),
+            onInteraction: (interaction) => this.#handleInteraction(interaction, {
+              key,
+              actor: senderId,
+              chatId,
+              requiresMention: body.chattype === 'group',
+            }),
+            onInteractionResolved: (resolution) => this.#handleInteractionResolved(resolution),
+          },
+        }));
+      } finally {
+        await progress?.flush();
+      }
 
       const chunks = splitUtf8(answer || '任务已完成，但没有生成可显示的文本。');
       let finalSent = false;

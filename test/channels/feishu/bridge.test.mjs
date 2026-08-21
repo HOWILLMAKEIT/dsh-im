@@ -306,6 +306,37 @@ test('bridge maps a Feishu conversation to a persistent Harness session and repl
   assert.equal(status.messagesRejected, 1);
 });
 
+test('Feishu text fallback shows progress during a long Harness turn', async () => {
+  const fixture = stateFixture([['p2p:ou_user', 'session-long']]);
+  const sent = [];
+  const started = deferred();
+  const release = deferred();
+  const bridge = new FeishuHarnessBridge({
+    client: textClient(async ({ text }) => sent.push(text)),
+    channel: {},
+    harness: {
+      sessionExists: async () => true,
+      ask: async (_sessionId, _text, options) => {
+        started.resolve();
+        await release.promise;
+        await options.onUpdate({ type: 'tool', name: '搜索' });
+        return '飞书长任务完成';
+      },
+    },
+    state: fixture.state,
+    status: bridgeStatus(),
+    allowedSenderOpenIds: new Set(['ou_user']),
+  });
+
+  const turn = bridge.accept(event('om_long', '执行长任务'));
+  await started.promise;
+  await eventually(() => sent.includes('正在处理，请稍候…'));
+  release.resolve();
+  await turn;
+
+  assert.equal(sent.at(-1), '飞书长任务完成');
+});
+
 test('bridge downloads an inbound Feishu image once and submits structured Harness content', async () => {
   const fixture = stateFixture([['p2p:ou_user', 'session-image']]);
   const downloaded = [];

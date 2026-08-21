@@ -4,6 +4,20 @@ import { isAbsolute } from 'node:path';
 
 import { adoptRegisteredWorkspaceSession } from './harness-session-binding.mjs';
 
+// A Harness turn is already cancellable through /stop.  Keeping the default
+// open-ended prevents a long-running turn from being reported as failed while
+// the Harness session continues working in the background.  Callers can still
+// pass a positive timeout when they explicitly want a deadline.
+export const DEFAULT_REPLY_TIMEOUT_MS = 0;
+
+// With an open-ended wait, a turn whose event stream stops growing AND whose
+// session is no longer running would otherwise be polled forever with no
+// `turn/end` and no error surfaced to the user.  After this much event-stream
+// silence the client double-checks `session.list`; a session still marked
+// running (e.g. one slow tool call) keeps waiting, a dead one rejects so the
+// channel can deliver an error message instead of silence.
+export const DEFAULT_TURN_IDLE_PROBE_MS = 300_000;
+
 // Every channel plugin runs in the same Host process. Sharing ownership by
 // Harness origin prevents two channel-specific clients bound to one Session
 // from claiming or cancelling each other's interactions.
@@ -252,6 +266,40 @@ function consumeInteractionOwnership(ownership, entries) {
   }
 }
 
+// A short, human-readable summary of what a tool call is about, extracted
+// from its arguments.  Only a small allowlist of well-known argument shapes
+// is surfaced (bash description, search query, paths); anything else stays
+// hidden so tool arguments never leak into progress messages uncontrolled.
+const TOOL_DETAIL_MAX_LENGTH = 60;
+
+function truncateDetail(text) {
+  const clean = text.replace(/\s+/gu, ' ').trim();
+  return clean.length <= TOOL_DETAIL_MAX_LENGTH
+    ? clean
+    : `${clean.slice(0, TOOL_DETAIL_MAX_LENGTH - 1)}…`;
+}
+
+function toolCallDetail(data) {
+  if (!data || typeof data.arguments !== 'string') return null;
+  let args;
+  try {
+    args = JSON.parse(data.arguments);
+  } catch {
+    return null;
+  }
+  if (!args || typeof args !== 'object') return null;
+  const candidates = [
+    typeof args.description === 'string' ? args.description : null,
+    typeof args.query === 'string' ? args.query : null,
+    typeof args.pattern === 'string' ? args.pattern : null,
+    typeof args.path === 'string' ? args.path : null,
+    typeof args.file_path === 'string' ? args.file_path : null,
+    typeof args.job_id === 'string' ? `后台任务 ${args.job_id}` : null,
+  ];
+  const first = candidates.find((candidate) => candidate && candidate.trim());
+  return first ? truncateDetail(first) : null;
+}
+
 export class HarnessReplyTracker {
   #promptRpcId;
   #lastSeq;
@@ -261,6 +309,7 @@ export class HarnessReplyTracker {
   #latestText = '';
   #finished = false;
   #reason = null;
+  #toolCalls = 0;
 
   constructor({ promptRpcId, afterSeq = -1 }) {
     this.#promptRpcId = promptRpcId;
@@ -287,8 +336,13 @@ export class HarnessReplyTracker {
     return this.#targetTurn;
   }
 
+  get lastSeq() {
+    return this.#lastSeq;
+  }
+
   consume(entries) {
     let update = null;
+    let narrate = null;
     const ordered = [...entries]
       .map((entry) => entry?.event ?? entry)
       .filter(Boolean)
@@ -339,17 +393,36 @@ export class HarnessReplyTracker {
         const text = assistantMessageText(event);
         if (text && text !== this.#latestText) {
           this.#latestText = text;
-          update = { type: 'text', text };
+          // Short intermediate narrations read as progress ("已确认曼城第
+          // 2,继续挖明细"); the long final answer stays behind the generic
+          // "正在生成回复…" so the channel reply never spoils the result.
+          const narration = text.length <= 140 && this.#toolCalls > 0
+            ? { type: 'narrate', text }
+            : null;
+          if (narration) narrate = narration;
+          update = narration ?? { type: 'text', text };
         }
         continue;
       }
 
       if (event.type === 'tool/call') {
-        update = { type: 'tool', name: event.data?.name ?? '工具' };
+        this.#toolCalls += 1;
+        update = {
+          type: 'tool',
+          name: event.data?.name ?? '工具',
+          index: this.#toolCalls,
+          detail: toolCallDetail(event.data),
+        };
       } else if (event.type === 'tool/result') {
         update = { type: 'status', text: '正在整理结果…' };
       }
     }
+    // The research loop writes a short narration and fires the next tool call
+    // inside the same poll batch.  With "last update wins" that trailing tool
+    // update would swallow the narration — the single most informative
+    // progress event — so a batch that contains both prefers the narration
+    // (the skipped tool ordinal naturally reappears on the next call).
+    if (narrate && !this.#finished && update?.type === 'tool') return narrate;
     return update;
   }
 }
@@ -381,6 +454,7 @@ export class HarnessClient {
   #fetch;
   #createWebSocket;
   #interactionReconnectDelayMs;
+  #turnIdleProbeMs;
   #rpcIdPrefix;
   #logPrefix;
   #commandExecutor;
@@ -401,6 +475,7 @@ export class HarnessClient {
     fetchImpl = fetch,
     createWebSocket = (url) => new WebSocket(url),
     interactionReconnectDelayMs = 500,
+    turnIdleProbeMs = DEFAULT_TURN_IDLE_PROBE_MS,
     rpcIdPrefix = 'im',
     logPrefix = 'dsh-im',
     commandExecutor,
@@ -412,6 +487,9 @@ export class HarnessClient {
     }
     if (!Number.isFinite(interactionReconnectDelayMs) || interactionReconnectDelayMs < 0) {
       throw new TypeError('interactionReconnectDelayMs must be a non-negative number');
+    }
+    if (!Number.isFinite(turnIdleProbeMs) || turnIdleProbeMs < 0) {
+      throw new TypeError('turnIdleProbeMs must be a non-negative number');
     }
     if (typeof rpcIdPrefix !== 'string' || !rpcIdPrefix.trim()) {
       throw new TypeError('rpcIdPrefix must be a non-empty string');
@@ -438,6 +516,7 @@ export class HarnessClient {
     this.#fetch = fetchImpl;
     this.#createWebSocket = createWebSocket;
     this.#interactionReconnectDelayMs = interactionReconnectDelayMs;
+    this.#turnIdleProbeMs = turnIdleProbeMs;
     this.#rpcIdPrefix = rpcIdPrefix.trim();
     this.#logPrefix = logPrefix.trim();
     this.#commandExecutor = commandExecutor;
@@ -908,7 +987,8 @@ export class HarnessClient {
 
   async ask(sessionId, prompt, options = {}) {
     if (typeof options === 'number') options = { timeoutMs: options };
-    const timeoutMs = options.timeoutMs ?? 600_000;
+    const timeoutMs = options.timeoutMs ?? DEFAULT_REPLY_TIMEOUT_MS;
+    const hasDeadline = Number.isFinite(timeoutMs) && timeoutMs > 0;
     const signal = options.signal;
     const onUpdate = typeof options.onUpdate === 'function' ? options.onUpdate : null;
     const onInteraction = typeof options.onInteraction === 'function'
@@ -997,8 +1077,16 @@ export class HarnessClient {
       }, 30_000, { rpcId: promptRpcId, signal });
 
       try {
-        const deadline = Date.now() + timeoutMs;
-        while (Date.now() < deadline) {
+        const deadline = hasDeadline ? Date.now() + timeoutMs : Infinity;
+        // Liveness watchdog: with an open-ended wait, a turn whose event stream
+        // stops growing and whose session is no longer running would otherwise
+        // be polled forever (no `turn/end`, no error, silent death).  After
+        // enough event-stream silence we double-check `session.list`: still
+        // running means a slow tool call, keep waiting; not running means the
+        // turn died abnormally, reject so the channel can tell the user.
+        let lastProgressSeq = baselineSeq;
+        let idleSince = Date.now();
+        while (!hasDeadline || Date.now() < deadline) {
           await sleep(300, signal);
           const history = await this.rpc(
             'session.history',
@@ -1012,6 +1100,10 @@ export class HarnessClient {
             if (!wasActive && ownership.active) ownership.reconnect?.();
           }
           const update = tracker.consume(history.events ?? []);
+          if (tracker.lastSeq > lastProgressSeq) {
+            lastProgressSeq = tracker.lastSeq;
+            idleSince = Date.now();
+          }
           if (update && onUpdate) {
             try {
               await onUpdate(update);
@@ -1019,7 +1111,20 @@ export class HarnessClient {
               console.warn(`[${this.#logPrefix}] ignored a progress update failure:`, error.message);
             }
           }
-          if (!tracker.finished) continue;
+          if (!tracker.finished) {
+            if (this.#turnIdleProbeMs > 0 && Date.now() - idleSince >= this.#turnIdleProbeMs) {
+              const running = await this.#probeSessionRunning(sessionId, options);
+              if (running) {
+                idleSince = Date.now();
+              } else {
+                throw new Error(
+                  `Harness turn appears dead: no new events for ${Math.round(this.#turnIdleProbeMs / 1000)}s`
+                  + ' and the session is not running',
+                );
+              }
+            }
+            continue;
+          }
           if (tracker.answer) return tracker.answer;
           if (ownership?.stopRequested) throw turnStoppedError();
           throw new Error(
@@ -1042,6 +1147,22 @@ export class HarnessClient {
       }
       interactionController?.abort(new DOMException('Harness turn finished', 'AbortError'));
       if (interactionTask) await interactionTask.catch(() => undefined);
+    }
+  }
+
+  // One best-effort `session.list` read: `running` true means the turn is
+  // still executing (e.g. one slow tool); false/unknown means it died without
+  // emitting `turn/end`.  A probe failure counts as still running — never
+  // report a death we cannot confirm.
+  async #probeSessionRunning(sessionId, options = {}) {
+    try {
+      const list = await this.rpc('session.list', {}, 30_000, options);
+      const item = Array.isArray(list?.items)
+        ? list.items.find((candidate) => candidate?.sessionId === sessionId)
+        : null;
+      return item ? item.running === true : true;
+    } catch {
+      return true;
     }
   }
 

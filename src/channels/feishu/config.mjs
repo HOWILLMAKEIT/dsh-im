@@ -62,7 +62,8 @@ export function loadConfig() {
     dshBin: process.env.DSH_BIN?.trim() || 'dsh',
     healthPort: Number.parseInt(process.env.BRIDGE_HEALTH_PORT ?? '3091', 10),
     statePath: resolve(process.env.BRIDGE_STATE_PATH ?? './data/state.json'),
-    replyTimeoutMs: Number.parseInt(process.env.HARNESS_REPLY_TIMEOUT_MS ?? '600000', 10),
+    // 0 means wait for the Harness turn to finish; /stop remains available.
+    replyTimeoutMs: Number.parseInt(process.env.HARNESS_REPLY_TIMEOUT_MS ?? '0', 10),
     allowedSenderOpenIds: requiredCsvSet(
       'FEISHU_ALLOWED_OPEN_IDS',
       process.env.FEISHU_ALLOWED_OPEN_IDS,
